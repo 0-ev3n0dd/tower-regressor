@@ -192,6 +192,7 @@ export const TALENTS = [
   { id: 'greed', name: 'Greedy Hands', desc: '+25% gold & farm yield per rank.', max: 4, cost: (r) => 1 + r, tier: 1 },
   { id: 'headstart', name: 'Head Start', desc: 'Start each run +2 levels per rank.', max: 3, cost: (r) => 2 + r * 2, tier: 2, req: 'body' },
   { id: 'bond', name: 'Bonded Souls', desc: 'Companions +15% stats per rank.', max: 3, cost: (r) => 2 + r * 2, tier: 2, req: 'study' },
+  { id: 'cartographer', name: "Cartographer's Memory", desc: 'Rank 1: memories reveal hidden nodes on Floors 7+ too. Rank 2: see the full layout of floors you have never seen.', max: 2, cost: (r) => 2 + r * 2, tier: 2, req: 'greed' },
   { id: 'returner', name: 'Class: Returner', desc: 'Unlock the Returner class.', max: 1, cost: () => 5, tier: 3, req: 'headstart' },
 ];
 

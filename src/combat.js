@@ -51,6 +51,7 @@ export function simulate(party, enemies, opts = {}) {
     if (t.shield > 0) { const ab = Math.min(t.shield, d); t.shield -= ab; d -= ab; }
     t.hp -= d;
     push(`${att.name} ${label} → ${t.name} -${dmg}${crit ? ' CRIT!' : ''}${dmg !== d ? ' (shielded)' : ''}`, crit ? 'crit' : att.side === 'party' ? 'hit' : 'hurt');
+    if (t.hp <= 0 && t.revive) { t.revive = false; t.revived = true; t.hp = Math.round(t.maxHp * 0.3); push(`[Mirror Draught] ${t.name} ${vb(t, 'refuse')} to fall. +${t.hp} HP`, 'memory'); return dmg; }
     if (t.hp <= 0) push(`${t.name} ${vb(t, 'fall')}.`, t.side === 'party' ? 'down' : 'kill');
     return dmg;
   };
