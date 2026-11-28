@@ -2,10 +2,11 @@
 import { STATS, STAT_NAMES, SKILLS, CLASSES, COMPANIONS, FLOORS, CHOICES, TALENTS, RARITIES, ITEM_NAMES } from './data.js';
 import { simulate, estimate } from './combat.js';
 import * as W from './world.js';
-import { MATERIALS, FLOOR_MATS, CONSUMABLES, GEAR_RECIPES, MAX_UP, NODE_TYPES, TESTS, buildMap, defaultRoute, nodeEnemies, rematchEnemies, nodeBase, upgradeCost, awakenCost, earlyUnlockCost, keyCost, GIFT_PREFS, BOND_LEVELS } from './world.js';
+import { MATERIALS, FLOOR_MATS, CONSUMABLES, GEAR_RECIPES, MAX_UP, NODE_TYPES, TESTS, buildMap, defaultRoute, nodeEnemies, rematchEnemies, nodeBase, upgradeCost, awakenCost, earlyUnlockCost, keyCost, GIFT_PREFS, BOND_LEVELS, CLIMB_CONS, openNext, gearBase, zoneMats } from './world.js';
+import { ZONES, zoneOf, zoneDef, mechOf, CLUES, CLUE_CATS, ENDINGS, TRUE_ENDINGS, SIGILS, SEAL_ORDER, RUIN_FLOORS, ZONE_BOSS_FLOORS, LORE, TUNE, TRUE_NAME, refStats } from './zones.js';
 
 export const SAVE_KEY = 'tower-regressor-save-v1'; // key kept so v1 saves migrate in place
-export const SAVE_VERSION = 2;
+export const SAVE_VERSION = 3;
 export const OFFLINE_CAP = 8 * 3600; // seconds
 const params = new URLSearchParams(typeof location !== 'undefined' ? location.search : '');
 export const DEBUG = params.get('debug') === '1';
@@ -24,6 +25,8 @@ function newMeta() {
   return {
     regressions: 0, rp: 0, rpTotal: 0, talents: {}, classes: { warrior: true, mage: true, scout: true },
     memory: {}, compLives: {}, bestFloor: 0, pokes: 0, deaths: 0, unlocked: {}, itemId: 1, testMem: {},
+    // v3
+    clues: {}, endings: {}, zonesSeen: {}, echoes: 0, dooms: 0, blessMem: {}, cycles: 0, refusals: 0,
   };
 }
 
@@ -39,6 +42,8 @@ function newRun(meta) {
     // v2: maps, materials, crafting, routes
     map: null, hp: null, routes: {}, mats: {}, cons: {}, buffs: {}, bond: {}, skillUnlocked: {}, keys: {},
     farmProg: { i: 0, t: 0, laps: 0 },
+    // v3: greed, corruption, active party, blessings, throne
+    greed: 0, corruption: 0, active: null, blessings: 0, blessOffer: null, throne: null, ending: null, keystone: false, zoneIntro: null, zonesThisRun: {}, top: 0, benched: {},
   };
 }
 
@@ -153,7 +158,17 @@ export function pickClass(id) {
 
 // ---------- derived stats ----------
 export function metaMult() {
-  return (1 + 0.05 * S.meta.regressions) * (1 + 0.1 * (S.meta.talents.body || 0));
+  const b = S.meta.talents.body || 0;
+  return (1 + 0.1 * S.meta.regressions) * (1 + 0.1 * Math.min(5, b) + 0.05 * Math.max(0, b - 5)) * (1 + 0.01 * S.meta.bestFloor) * ironWill();
+}
+// Iron Will: every Blessing you refuse makes you permanently a little stronger (max +50%).
+export const ironWill = () => 1 + Math.min(0.5, 0.02 * (S.meta.refusals || 0));
+// Tower Attunement: each floor past 10 cleared this run makes you stronger; Blessings (+Greed) add more.
+export function topCleared() { return S.run.top || 0; }
+export function attunement() { return Math.pow(TUNE.attune, Math.max(0, topCleared() - 10)); }
+export function runMult() {
+  const t = S.meta.talents.tempered || 0;
+  return attunement() * Math.pow(TUNE.bless, S.run.blessings || 0) * (1 + 0.08 * t * Math.max(1, S.meta.dooms || 0));
 }
 
 function gearTotals() {
@@ -168,8 +183,9 @@ function gearTotals() {
 export function playerStats() {
   const R = S.run; const st = R.stats; const m = metaMult(); const g = gearTotals();
   const fl = R.flags;
-  const dmgM = (fl.blood ? 1.3 : 1) * (fl.altarComp ? 1.4 : 1);
-  const hpM = fl.blood ? 0.75 : 1;
+  const cor = R.corruption || 0; const rm = runMult();
+  const dmgM = (fl.blood ? 1.3 : 1) * (fl.altarComp ? 1.4 : 1) * (1 + 0.05 * cor) * rm;
+  const hpM = (fl.blood ? 0.75 : 1) * Math.max(0.3, 1 - 0.05 * cor) * rm;
   return {
     hp: Math.round(((40 + st.vit * 10 + R.level * 6) * m + g.hp) * hpM),
     mp: Math.round(15 + R.level * 2 + st.int * 2 + (CLASSES[R.cls].main === 'atk' ? st.str * 0.6 + st.agi * 0.4 : st.int)),
@@ -296,7 +312,7 @@ export function genItem(tier, minRarity) {
   for (; ri < RARITIES.length - 1; ri++) { roll -= RARITIES[ri].w; if (roll <= 0) break; }
   if (minRarity) ri = Math.max(ri, RARITIES.findIndex((x) => x.id === minRarity));
   const rar = RARITIES[ri];
-  const p = (2 + tier * 1.6) * rar.mult * (0.85 + r() * 0.3);
+  const p = gearBase(tier) * rar.mult * (0.85 + r() * 0.3);
   const st = {};
   if (slot === 'weapon') {
     const main = S.run.cls ? CLASSES[S.run.cls].main : 'atk';
@@ -348,13 +364,13 @@ export function buy(k) {
   const c = it.cost(R.shop[k]);
   if (R.gold < c) { msg('[Insufficient gold. The System recommends being richer.]', 'snark'); changed(); return; }
   R.gold -= c; R.shop[k]++;
-  if (k === 'crate') addItem(genItem(Math.max(1, Math.min(12, R.floor - 1))));
+  if (k === 'crate') addItem(genItem(Math.max(1, Math.min(100, R.floor - 1))));
   else msg(`[Purchased: ${it.name}]`);
   changed();
 }
 
 // ---------- skills ----------
-export const SKILL_MAX = 10;
+export const SKILL_MAX = 15;
 export function skillList() {
   const R = S.run; if (!R.cls) return [];
   return CLASSES[R.cls].skills.map((k) => ({ key: k, def: SKILLS[k], lvl: R.skillLv[k] || 1, unlocked: R.level >= SKILLS[k].lv || !!R.skillUnlocked[k], early: !!R.skillUnlocked[k] && R.level < SKILLS[k].lv }));
@@ -371,7 +387,7 @@ export function upgradeSkill(k) {
   if (c.mats && !hasMats(c.mats)) { msg('[Not enough materials to awaken this skill.]', 'snark'); changed(); return false; }
   if (c.mats) spendMats(c.mats);
   R.sp--; R.skillLv[k] = (R.skillLv[k] || 1) + 1;
-  msg(`[${SKILLS[k].name} reached Lv.${R.skillLv[k]}${R.skillLv[k] > 5 ? ' (Awakened)' : ''}.]`, R.skillLv[k] > 5 ? 'hidden' : 'sys');
+  msg(`[${SKILLS[k].name} reached Lv.${R.skillLv[k]}${R.skillLv[k] > 10 ? ' (Transcended)' : R.skillLv[k] > 5 ? ' (Awakened)' : ''}.]`, R.skillLv[k] > 5 ? 'hidden' : 'sys');
   changed(); return true;
 }
 export function unlockSkillEarly(k) {
@@ -388,17 +404,37 @@ export function unlockSkillEarly(k) {
 export function joinedComps() {
   return Object.entries(S.run.comps).filter(([, c]) => c.joined && !c.gone).map(([id]) => id);
 }
+export const PARTY_MAX = 3;
+// Up to 3 companions fight with you. Choose who in the Party window.
+export function activeComps() {
+  const j = joinedComps(); const R = S.run; const bench = R.benched || {};
+  const a = (R.active || []).filter((id) => j.includes(id)).slice(0, PARTY_MAX);
+  for (const id of j) if (a.length < PARTY_MAX && !a.includes(id) && !bench[id]) a.push(id);
+  return a;
+}
+export function toggleActive(id) {
+  const R = S.run; if (!joinedComps().includes(id)) return false;
+  R.benched = R.benched || {};
+  let a = activeComps();
+  if (a.includes(id)) { a = a.filter((x) => x !== id); R.benched[id] = true; }
+  else {
+    delete R.benched[id];
+    if (a.length >= PARTY_MAX) { const out = a.pop(); R.benched[out] = true; }
+    a.push(id);
+  }
+  R.active = a; save(); changed(); return true;
+}
 
 export function compUnit(id) {
   const c = COMPANIONS[id]; const lives = S.meta.compLives[id] || 0;
   const bl = bondLevel(id);
-  const sc = (1 + 0.16 * (S.run.level - 1)) * (1 + 0.15 * (S.meta.talents.bond || 0)) * (1 + 0.1 * lives) * (1 + 0.08 * bl);
+  const sc = (1 + 0.16 * (S.run.level - 1)) * (1 + 0.15 * (S.meta.talents.bond || 0)) * (1 + 0.1 * lives) * (1 + 0.08 * bl) * runMult() * (1 + 0.01 * S.meta.bestFloor);
   const b = c.base;
   return {
     id, name: c.name, side: 'party', hp: Math.round(b.hp * sc), maxHp: Math.round(b.hp * sc), mp: b.mp, maxMp: b.mp,
     atk: b.atk * sc, mag: b.mag * sc, def: b.def * sc, spd: b.spd + S.run.level * 0.3, crit: 0.08, eva: 0.03,
     tank: !!c.tank, skills: c.skills.map((k) => ({ key: k, lvl: 1 })), tauntLine: 'HIT ME, COWARDS!',
-    pastMove: lives > 0 || bl >= 3 ? c.pastMove : null, pastChance: Math.min(0.4, 0.1 * lives + (bl >= 3 ? 0.08 : 0) + (bl >= 5 ? 0.07 : 0)), he: id === 'daeho' ? 'he' : 'she',
+    pastMove: lives > 0 || bl >= 3 ? c.pastMove : null, pastChance: Math.min(0.4, 0.1 * lives + (bl >= 3 ? 0.08 : 0) + (bl >= 5 ? 0.07 : 0)), he: ['daeho', 'gunwoo', 'baek'].includes(id) ? 'he' : 'she',
   };
 }
 
@@ -406,12 +442,31 @@ export function curHp() { const max = playerStats().hp; return S.run.hp == null 
 export function buildParty(full = false) {
   const R = S.run; const p = playerStats(); const b = R.buffs;
   const dm = (b.tonic > 0 ? 1.25 : 1) * (R.map && b.ember === R.map.n ? 1.2 : 1);
+  const onFloor = (k) => R.map && b[k] === R.map.n;
   const player = {
     id: 'player', name: 'You', side: 'party', hp: full ? p.hp : curHp(), maxHp: p.hp, mp: p.mp, maxMp: p.mp, atk: p.atk * dm, mag: p.mag * dm, def: p.def * (b.ward > 0 ? 1.35 : 1),
-    spd: p.spd, crit: p.crit, eva: p.eva, regs: S.meta.regressions, revive: !!(R.map && b.mirror === R.map.n),
+    spd: p.spd, crit: p.crit, eva: p.eva, regs: S.meta.regressions, revive: !!(onFloor('mirror') || onFloor('phoenix')), reviveAt: onFloor('phoenix') ? 0.6 : 0.3,
     skills: skillList().filter((s) => s.unlocked).map((s) => ({ key: s.key, lvl: s.lvl })),
   };
-  return [player, ...joinedComps().map(compUnit)];
+  return [player, ...activeComps().map(compUnit)];
+}
+// Zone mechanics in fights
+export function fightOpts(n, climbing = true) {
+  const R = S.run; const o = {};
+  if (n > 12) o.armorK = 60 * (refStats(n).atk / 140) * TUNE.armor;
+  if (climbing && mechOf(n) === 'time' && n > 12 && !(R.map && R.buffs.hourglass === n)) o.enrage = { every: 8, amt: 0.1 };
+  return o;
+}
+function copyOfYou(name, frac, id, n) {
+  const p = playerStats();
+  // copies keep your offence, but their armour is capped to the floor's level (otherwise high-DEF builds stalemate)
+  const dcap = n > 12 ? refStats(n).def * 2 : Infinity;
+  return { id, name, side: 'enemy', hp: Math.round(p.hp * frac), maxHp: Math.round(p.hp * frac), mp: 0, maxMp: 0, atk: Math.max(p.atk, p.mag) * frac, mag: 0, def: Math.min(p.def * frac, dcap), spd: p.spd, crit: p.crit, eva: 0.02, skills: [] };
+}
+function zoneExtras(n, kind) {
+  const out = [];
+  if (mechOf(n) === 'mirror' && n > 12) out.push(copyOfYou('Your Reflection', 0.3, 'refl', n));
+  return out;
 }
 
 export function buildEnemies(f, scale = f.scale || 1) {
@@ -429,9 +484,16 @@ function betrayalPlan() {
 }
 
 export function odds(n) {
-  const f = FLOORS[n - 1];
   // The System does not foresee betrayal. That's the point.
-  return estimate(buildParty(), buildEnemies(f), {}, 40);
+  return estimate(buildParty(), bossFoes(n), fightOpts(n), 40);
+}
+// The floor boss, with zone mechanics and late consequences of early choices
+export function bossFoes(n) {
+  const R = S.run; const f = FLOORS[n - 1]; const list = buildEnemies(f);
+  if (n === 60 && R.choicesMade[6] === 'f6_gold') for (const e of list) { e.hp = e.maxHp = Math.round(e.maxHp * 1.25); }
+  if (n === 60 && R.comps.baek && R.comps.baek.gone === 'defected') list.push({ ...compUnit('baek'), id: 'baekE', side: 'enemy', name: 'Baek (bought)', pastMove: null });
+  if (n === 90 && R.flags.sacrificed) { const c = COMPANIONS[R.flags.sacrificed]; list.push({ ...copyOfYou(`Echo of ${c.name}`, 0.5, 'sacE', n), name: `Echo of ${c.name}` }); }
+  return [...list, ...zoneExtras(n, 'boss')];
 }
 
 // ---------- tower ----------
@@ -440,11 +502,12 @@ export const mem = (n) => S.meta.memory[n] || null;
 
 export function canSpeedClear(n) {
   const m = mem(n); const f = floorDef(n);
-  return !!(m && m.cleared && f.type !== 'choice' && S.run.floor === n && !(S.run.map && S.run.map.n === n && S.run.map.path.length));
+  return !!(m && m.cleared && f.type !== 'choice' && n !== 100 && S.run.floor === n && !S.run.blessOffer && !(S.run.map && S.run.map.n === n && S.run.map.path.length));
 }
 
 export function memoryNotes(n) {
   const m = mem(n); const f = floorDef(n); const notes = [];
+  if (n === 75 && S.run.flags.leftYuna && !m) notes.push('[Sister Ahn] "I heard what you did on Floor 3. You stepped over a bleeding girl." She won\'t open the door for you.');
   if (!m) return notes;
   if (f.type === 'puzzle') {
     if (m.answer != null) notes.push(`[Memory] The answer is "${f.options[m.answer]}".`);
@@ -455,6 +518,7 @@ export function memoryNotes(n) {
   if (m.betrayed) notes.push('[Memory] Seo-rin stabbed you in the back here.');
   if (m.cleared && f.type !== 'choice') notes.push('[Memory] You have beaten this. Speed-clear available.');
   if (f.type === 'choice' && f.choices.some((c) => CHOICES[c].memory)) notes.push('[Memory] Something here feels familiar...');
+  if (n === 75 && S.run.flags.leftYuna) notes.push('[Sister Ahn] "I heard what you did on Floor 3. You stepped over a bleeding girl." She won\'t open the door for you. (Unless you remember her name.)');
   return notes;
 }
 
@@ -472,8 +536,17 @@ export function fight(n) {
   const plan = f.betrayal ? betrayalPlan() : null;
   const sr = R.comps.seorin;
   const pre = [];
+  if (!R.cleared[n] && f.intro && f.boss) pre.push(f.intro);
   if (f.betrayal && sr && sr.joined && !sr.gone && !plan) pre.push((S.meta.compLives.seorin || 0) > 0 ? 'Seo-rin\'s hand is on her dagger. It stays there. "...Not you. Not again."' : 'Seo-rin glances at the hunters, then at you. "Paid them off already. Relax."');
-  const res = simulate(buildParty(), buildEnemies(f), { betray: plan });
+  const bk = R.comps.baek;
+  if (n === 60 && bk && bk.joined && !bk.gone && R.greed >= 8) {
+    bk.gone = 'defected';
+    pre.push('Baek looks at the Tithe-Collector\'s gold, then at you. "You taught me everything has a price." He walks over to the other side.');
+    msg('[Companion lost: Baek. Reason: you made greed look good.]', 'danger');
+  } else if (n === 60 && bk && bk.joined && !bk.gone) pre.push('The Collector offers Baek a fortune. He spits on it. "Not for sale. Not this time."');
+  if (n === 60 && R.choicesMade[6] === 'f6_gold') pre.push('[The Collector opens Mammon\'s ledger to page one. "250 gold, Floor 6. With interest." It grows larger.]');
+  if (n === 90 && R.flags.sacrificed) pre.push(`[Something steps out of the Builder's shadow: an echo of ${COMPANIONS[R.flags.sacrificed].name}, the one you gave to the altar on Floor 9.]`);
+  const res = simulate(buildParty(), bossFoes(n), { betray: plan, ...fightOpts(n) });
   afterFight(res);
   if (plan && res.units.find((u) => u.id === 'seorin' && u.left)) {
     sr.gone = 'betrayed'; R.seen[n].betrayed = true;
@@ -508,57 +581,85 @@ export function availableChoices(n, list) {
     if (c.memory && !mem(c.memory)) return false;
     if (c.needsBetrayalMemory && !(mem(10) && mem(10).betrayed)) return false;
     if (id === 'f9_companion' && !joinedComps().length) return false;
+    if (c.needsNotLeftYuna && S.run.flags.leftYuna) return false;
     return true;
   });
 }
 
 function join(id, trust, quiet) {
   const R = S.run; const lives = S.meta.compLives[id] || 0; const c = COMPANIONS[id];
+  if (id === 'gunwoo' && joinedComps().includes('daeho')) { trust += 2; msg('[Dae-ho and Gunwoo bump fists so hard the cave shakes. Gunwoo trusts you because his brother does. Trust +2]', 'unlock'); }
   R.comps[id] = { joined: true, trust: trust + lives, gone: null };
   msg(`[${c.name} (${c.role}) has joined your party.]`, 'unlock');
   if (lives > 0) msg(`[Remnant Memory] ${c.deja[Math.min(lives, 3) - 1]}`, 'memory');
   unlock('party', '[Party window unlocked.]');
 }
 
-export function choose(n, id) {
+export function choose(n, id, auto = false) {
   const R = S.run; const f = floorDef(n);
   const list = f.type === 'choice' ? f.choices : f.postChoices || [];
   if (!availableChoices(n, list).includes(id)) return null;
   const isPost = f.type !== 'choice';
-  if (!isPost && (!atBoss(n) || R.cleared[n])) return null;
+  if (!isPost && ((!auto && !atBoss(n)) || R.cleared[n])) return null;
   if (isPost && (!R.cleared[n] || R.choicesMade[n])) return null;
   const seen = seeFloor(n); seen.choice = id; R.choicesMade[n] = id;
   const out = []; let skipTo = null;
   const ps = playerStats();
   switch (id) {
     case 'f3_help': R.gold = Math.max(0, R.gold - 15); out.push('You bind her wounds. It hurts you more than it should.', '"Thank you. You\'re bad at bandages. Sorry."'); join('yuna', 1); break;
-    case 'f3_leave': gainGold(40); R.flags.leftYuna = true; out.push('You step over her. Behind you, the Administrator laughs.', '[+40 gold. The System says nothing. Loudly.]'); break;
+    case 'f3_leave': gainGold(40); R.flags.leftYuna = true; out.push('You step over her. Behind you, the Administrator laughs.', '[+40 gold. The System says nothing. Loudly.]'); addGreed(1, 'You left her bleeding.'); break;
     case 'f3_mem': out.push('She freezes when you say her name.', '[Hidden dialogue] Trust established instantly.'); join('yuna', 3); break;
     case 'f6_free': out.push('You smash the chains. He hugs you. Ribs crack.', '"I\'m Dae-ho! I owe you lunch. And my life. Mostly lunch."'); join('daeho', 1); break;
-    case 'f6_gold': gainGold(250); out.push('You fill your pockets. The prisoner remembers your face.', '[+250 gold]'); break;
+    case 'f6_gold': gainGold(250); out.push('You fill your pockets. The prisoner remembers your face.', '[+250 gold]'); addGreed(2, 'You chose gold over a man in chains.'); break;
     case 'f6_mem': gainGold(250); out.push('Dae-ho pulls a key from his boot, laughing. "How did you know?"', '[Secret route] You take the gold AND the friend.'); join('daeho', 2); break;
     case 'f9_companion': {
       const ids = joinedComps(); const v = ids[ids.length - 1]; const c = COMPANIONS[v];
-      R.comps[v].gone = 'sacrificed'; R.flags.altarComp = true;
+      R.comps[v].gone = 'sacrificed'; R.flags.altarComp = true; R.flags.sacrificed = v; addGreed(3, `You traded ${c.name} for power.`);
       out.push(`${c.name} steps onto the altar before you can stop them.`, `"Climb, idiot. Make it worth it."`, `[${c.name} is gone. Power surges through you. +40% ATK/MAG]`);
       break;
     }
-    case 'f9_blood': R.flags.blood = true; out.push('You cut your palm. The altar drinks. And drinks.', '[-25% max HP this run. +30% ATK/MAG]');
+    case 'f9_blood': R.flags.blood = true; addGreed(1, 'You bled for power.'); out.push('You cut your palm. The altar drinks. And drinks.', '[-25% max HP this run. +30% ATK/MAG]');
       if (!S.meta.classes.bloodKnight) { S.meta.classes.bloodKnight = true; out.push('[Hidden class unlocked: Blood Knight] (Selectable after regression)'); msg('[Hidden class unlocked: Blood Knight]', 'hidden'); }
       break;
     case 'f9_gold':
       if (R.gold < 400) { msg('[Insufficient gold. The altar is offended.]', 'snark'); changed(); seen.choice = null; delete R.choicesMade[n]; return { fail: true }; }
-      R.gold -= 400; out.push('The altar eats your gold. It burps.', '[-400 gold]'); break;
+      R.gold -= 400; addGreed(1, 'You paid the altar. It learned your price.'); out.push('The altar eats your gold. It burps.', '[-400 gold]'); break;
     case 'f9_mem': gainGold(200); out.push('You strike the cracked rune. The altar shatters. A hidden stair spirals up past Floor 10.', '[Secret route] Floor 10 bypassed. +200 gold.'); skipTo = 11; break;
     case 'f8_accept': out.push('"Fine. Don\'t slow me down." She doesn\'t say thank you.'); join('seorin', 0); break;
     case 'f8_refuse': out.push('She shrugs and vanishes. You feel watched for the rest of the floor.'); break;
-    case 'f8_mem': R.gold = Math.max(0, R.gold - 100); out.push('Her eyes go cold, then thoughtful. "...Double it, then."', '[Hidden dialogue] -100 gold. Seo-rin\'s loyalty is bought. Properly.'); join('seorin', 3); break;
+    case 'f8_mem': R.gold = Math.max(0, R.gold - 100); addGreed(1, 'You bought loyalty.'); out.push('Her eyes go cold, then thoughtful. "...Double it, then."', '[Hidden dialogue] -100 gold. Seo-rin\'s loyalty is bought. Properly.'); join('seorin', 3); break;
+    default: {
+      const c = CHOICES[id] || {};
+      if (c.join) {
+        const [cid, tr] = c.join;
+        join(cid, tr);
+        out.push(...joinLines(id));
+        if (cid === 'iyeon') grantClue('c2');
+        if (id === 'f55_buy') R.flags.baekBought = true;
+      } else if (id === 'f55_leave') out.push('You walk past the auction. Somewhere behind you, the rogue laughs. "Your loss!"');
+      else if (!c.eff) out.push('You make your choice.');
+      if (c.eff) { const e = applyEff(n, c.eff); applyRewards(e.rw); out.push(...(e.notes.length ? [`[${e.notes.join(', ')}]`] : [])); }
+    }
   }
   let rewards = null;
   if (!isPost) rewards = clearFloor(n, { skipTo });
   save(); changed();
   return { out, rewards };
 }
+const JOIN_LINES = {
+  f15_take: ['The girl grabs your hand. Her reflection grabs the other. "I\'m Mirae. She\'s also Mirae. We\'re coming."'],
+  f15_mem: ['Mirae stares. Her reflection bursts into tears. "...We knew you\'d come back."'],
+  f35_dig: ['You dig until your hands bleed. The giant crawls free. "Gunwoo. You smell like my idiot brother\'s friends."'],
+  f35_mem: ['He goes still at his brother\'s name, then laughs. "Then I\'ll hold still."'],
+  f55_buy: ['You pay. The rogue bows. "Baek. Property of you. For now. Everything has a price, boss."'],
+  f55_free: ['The riot is glorious. Baek walks off the block whistling. "Free AND employed? I like you."'],
+  f55_mem: ['Baek grins. "Ha! Fine. I always pay my debts. Eventually."'],
+  f75_free: ['The lock breaks. The priestess steps out, blinking. "Sister Ahn. Thank you. Ask me anything, except what I believe. I\'m still working that out."'],
+  f75_mem: ['Sister Ahn\'s hands shake. "He was a man. I knew it." She walks out of the confessional and never looks back.'],
+  f85_help: ['You talk for hours: about the floors, the greed, the System. Finally she opens the box. "Iyeon. Last of the builders. Let\'s not repeat them."'],
+  f85_mem: ['Iyeon\'s eyes widen. "That note was real. Then so are you."'],
+};
+const joinLines = (id) => JOIN_LINES[id] || [];
 
 export function speedClear(n) {
   if (!canSpeedClear(n)) return null;
@@ -571,6 +672,36 @@ export function speedClear(n) {
   const rewards = clearFloor(n, { speed: true });
   save();
   return { rewards };
+}
+
+// Memory Ascent (talent): speed-clear every remembered floor in a row, choices and Blessings included.
+export function canAscend() {
+  const R = S.run; const n = R.floor; const m = mem(n);
+  if (!(S.meta.talents.ascent > 0) || R.phase !== 'play' || R.map || R.pendingDeath || R.throne || R.ending) return false;
+  if (R.blessOffer) return S.meta.blessMem[R.blessOffer] != null;
+  if (!m || !m.cleared || n >= 100) return false;
+  const f = floorDef(n);
+  if (f.type === 'choice') return !!(m.choice && availableChoices(n, f.choices).includes(m.choice));
+  return true;
+}
+export function ascend() {
+  const R = S.run; let count = 0; const start = R.floor;
+  for (let guard = 0; guard < 120 && canAscend(); guard++) {
+    if (R.blessOffer) { acceptBlessing(!!S.meta.blessMem[R.blessOffer], true); continue; }
+    const n = R.floor; const f = floorDef(n);
+    if (f.type === 'choice') { seeFloor(n); choose(n, mem(n).choice, true); if (!R.routes[n]) R.routes[n] = (mem(n).route) || defaultRoute(n); }
+    else {
+      if (f.type === 'puzzle') seeFloor(n).answer = f.answer;
+      if (!R.routes[n]) R.routes[n] = (mem(n) && mem(n).route) || defaultRoute(n);
+      clearFloor(n, { speed: true, quiet: true });
+      const pc = mem(n).choice;
+      if (f.postChoices && pc && availableChoices(n, f.postChoices).includes(pc)) choose(n, pc);
+    }
+    count++;
+  }
+  if (count) msg(`[Memory Ascent] You climb from Floor ${start} to Floor ${R.floor} on memory alone. ${count} floor${count > 1 ? 's' : ''}.`, 'memory');
+  save(); changed();
+  return { count, from: start, to: R.floor };
 }
 
 function clearFloor(n, opts = {}) {
@@ -592,15 +723,93 @@ function clearFloor(n, opts = {}) {
   if (f.reward.drop && r() < f.reward.drop) { const it = genItem(n); addItem(it); rw.items.push(it); }
   for (const id of joinedComps()) R.comps[id].trust++;
   S.meta.bestFloor = Math.max(S.meta.bestFloor, n);
-  if (f.quip) msg(f.quip, 'clear'); else msg(`[Floor ${n} cleared.]`, 'clear');
+  R.top = Math.max(R.top || 0, n);
+  if (!opts.quiet) { if (f.quip) msg(f.quip, 'clear'); else msg(`[Floor ${n} cleared.]`, 'clear'); }
+  v3OnClear(n, opts);
   if (n === 1) { unlock('skills', '[Skill window unlocked.]'); }
   if (n === 2) { unlock('shop', '[Shop unlocked. Gold now has a purpose.]'); unlock('farm', '[Farming unlocked. Cleared floors auto-run along the route you took.]'); }
   if (n >= 4) unlock('regress', '[A strange option has appeared in your status window: Regression.]');
   if (n === 6 && !S.meta.classes.swordsaint) { S.meta.classes.swordsaint = true; msg('[Milestone: Floor 6. Class "Swordsaint" can be chosen after regression.]', 'hidden'); }
-  if (n === FLOORS.length) msg('[You have reached the top of this version. Regress for a stronger run, or keep farming.]', 'unlock');
   changed();
   return rw;
 }
+
+// ---------- v3: clues, greed, blessings, zones ----------
+const GLITCH_AT = { 30: 'g2', 50: 'g3', 70: 'g4', 90: 'g5' };
+export function grantClue(id, quiet) {
+  const M = S.meta; if (!CLUES[id] || M.clues[id]) return false;
+  M.clues[id] = Date.now();
+  unlock('journal', '[Journal unlocked. Clues, ruins and memories are recorded there.]');
+  const c = CLUES[id];
+  if (!quiet) {
+    if (c.cat === 'glitch') msg(c.text, 'glitch');
+    msg(`[Journal: ${c.name}]`, c.cat === 'glitch' ? 'glitch' : 'memory');
+  }
+  checkClassUnlocks();
+  changed(); return true;
+}
+export const hasClue = (id) => !!S.meta.clues[id];
+export function loreStage() {
+  const M = S.meta;
+  if (M.clues.dm2 || M.clues.g4) return 'truth';
+  if (M.clues.g1 || M.bestFloor >= 31) return 'cracks';
+  return 'worship';
+}
+export function addGreed(k, why) {
+  const R = S.run; R.greed = (R.greed || 0) + k;
+  const st = loreStage();
+  const tail = st === 'worship' ? 'The System approves.' : st === 'cracks' ? 'The System\'s window flickers.' : '[...careful.]';
+  msg(`[Greed +${k}: ${R.greed}] ${why || ''} ${tail}`.trim(), 'greed');
+}
+function checkClassUnlocks() {
+  const M = S.meta; const R = S.run;
+  const give = (id, why) => { if (M.classes[id]) return; M.classes[id] = true; msg(`[${why}] Class "${CLASSES[id].name}" can be chosen after regression.`, 'hidden'); };
+  const ruins = ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'].filter((k) => M.clues[k]).length;
+  if (ruins >= 9) give('heir', 'Hidden class unlocked');
+  if ((M.echoes || 0) >= 5) give('echoWalker', 'Hidden class unlocked');
+  let hz = 0; for (let n = 31; n <= 40; n++) if ((M.memory[n] && M.memory[n].hiddenFound) || (R.seen[n] && R.seen[n].hiddenFound)) hz++;
+  if (hz >= 3) give('shadowblade', 'Hidden class unlocked');
+}
+function v3OnClear(n, opts) {
+  const R = S.run; const M = S.meta; const f = floorDef(n);
+  if (n === 3) unlock('journal', '[Journal unlocked. The System keeps notes. So should you.]');
+  if (f.sigil) grantClue(f.sigil, opts.quiet);
+  if (GLITCH_AT[n]) grantClue(GLITCH_AT[n], opts.quiet);
+  const ms = { 20: 'mirrorKnight', 30: 'plagueDoctor', 50: 'chronomancer' };
+  if (ms[n] && !M.classes[ms[n]]) { M.classes[ms[n]] = true; msg(`[Milestone: Floor ${n}. Class "${CLASSES[ms[n]].name}" can be chosen after regression.]`, 'hidden'); }
+  if (n === 60 && (R.greed || 0) === 0 && !M.classes.ascetic) { M.classes.ascetic = true; msg('[Hidden class unlocked: Ascetic] You reached Floor 60 wanting nothing. The System has no idea what to do with you.', 'hidden'); }
+  if (n === 55) { const s = R.comps.seorin; if (s && s.joined && !s.gone && s.trust >= 3) { msg('Seo-rin stops you in the market. "There\'s something I should have told you on Floor 10."', 'memory'); grantClue('c1', opts.quiet); } }
+  if (ZONE_BOSS_FLOORS.includes(n) && n < 100) {
+    R.blessOffer = n;
+    if (!opts.quiet) msg(`[Zone cleared: ${zoneDef(n).name}. The System offers a Blessing.]`, 'unlock');
+  }
+  if (n === 100 && !R.throne) { R.throne = { stage: 'choose' }; msg('[The throne is empty. It is waiting for you.]', 'hidden'); }
+  checkClassUnlocks();
+}
+export function blessingText() {
+  const st = loreStage();
+  if (st === 'worship') return { title: 'System Blessing', body: 'The System is pleased with you. Accept its blessing: +12% HP and ATK/MAG for the rest of this life.', yes: 'Accept the gift (+2 Greed)', no: 'Refuse' };
+  if (st === 'cracks') return { title: 'System Blessing?', body: 'The window glitches as it offers: +12% HP and ATK/MAG for this life. Under the text, faintly: [d̷o̷n̷\'̷t̷]', yes: 'Accept anyway (+2 Greed)', no: 'Refuse' };
+  return { title: 'Bait', body: 'You know what this is now. Power, offered to see if you\'ll take it. +12% HP and ATK/MAG for this life. The System says nothing at all.', yes: 'Take the bait (+2 Greed)', no: 'Refuse' };
+}
+export function acceptBlessing(yes, quiet) {
+  const R = S.run; const n = R.blessOffer; if (!n) return false;
+  R.blessOffer = null; S.meta.blessMem[n] = !!yes;
+  if (yes) { R.blessings = (R.blessings || 0) + 1; addGreed(2, 'You accepted a Blessing.'); if (!quiet) msg(`[Blessed ×${R.blessings}. Power floods in. It feels wonderful. That is the point.]`, 'level'); }
+  else { S.meta.refusals = (S.meta.refusals || 0) + 1; if (!quiet) msg(`[Blessing refused. The window lingers, then closes. Was that... relief?] Iron Will: +${Math.round((ironWill() - 1) * 100)}% (permanent).`, 'memory'); }
+  save(); changed(); return true;
+}
+// zone intros (first time ever) and a feed line each run
+function enterZone(n) {
+  const R = S.run; const z = zoneOf(n); const Z = ZONES[z - 1];
+  if (n !== Z.from && R.zonesThisRun[z]) return;
+  if (R.zonesThisRun[z]) return;
+  R.zonesThisRun[z] = true;
+  if (z === 1) return;
+  if (!S.meta.zonesSeen[z]) { S.meta.zonesSeen[z] = true; R.zoneIntro = z; }
+  msg(`[Zone ${z}: ${Z.name}] ${Z.mech ? `Mechanic: ${Z.mechName}.` : ''}`, 'zone');
+}
+export function dismissZoneIntro() { S.run.zoneIntro = null; save(); changed(); }
 
 // ---------- migration ----------
 function migrate() {
@@ -609,8 +818,21 @@ function migrate() {
     for (const k of Object.keys(R.cleared)) if (R.cleared[k] && !R.routes[k]) R.routes[k] = defaultRoute(+k);
     if (R.farm && !R.routes[R.farm]) R.farm = null;
     R.farmProg = { i: 0, t: 0, laps: 0 };
-    S.v = SAVE_VERSION;
+    S.v = 2;
     msg('[System update v2] Floors are now branching maps with their own materials. Your cleared floors were given a default farming route. Clear them again to save a better one.', 'hidden');
+  }
+  if ((S.v || 1) < 3) {
+    const M = S.meta;
+    for (const k of ['clues', 'endings', 'zonesSeen', 'blessMem']) M[k] = M[k] || {};
+    for (const k of ['echoes', 'dooms', 'cycles', 'refusals']) M[k] = M[k] || 0;
+    for (const [k, v] of Object.entries({ greed: 0, corruption: 0, blessings: 0, keystone: false, zonesThisRun: {}, benched: {} })) if (R[k] == null) R[k] = v;
+    R.top = Math.max(0, ...Object.keys(R.cleared).filter((k) => R.cleared[k]).map(Number));
+    // greed you already earned in earlier choices
+    const g = { f3_leave: 1, f6_gold: 2, f8_mem: 1, f9_companion: 3, f9_blood: 1, f9_gold: 1 };
+    for (const id of Object.values(R.choicesMade || {})) R.greed += g[id] || 0;
+    if (R.floor > 12 && R.cleared[12]) R.floor = 13;
+    S.v = SAVE_VERSION;
+    msg('[System update v3] The tower now has 100 floors in 10 zones. A Journal records clues. Some choices you made are now counted as Greed. The System is... watching more closely.', 'hidden');
   }
   if (!R.farmProg) R.farmProg = { i: 0, t: 0, laps: 0 };
 }
@@ -644,6 +866,9 @@ export function startClimb(n) {
     R.map = { n, pos: null, path: [], resolved: true, replay: !!R.cleared[n] };
     R.hp = null;
     if (!R.cleared[n]) seeFloor(n);
+    enterZone(n);
+    if (n >= 11 && S.meta.regressions >= 1) grantClue('g1');
+    if (n > 12 && mechOf(n) === 'dark') msg('[Darkness] You can only see one step ahead.', 'zone');
     if (!isUnlocked('maps')) { unlock('maps'); msg('[Each floor is a map. Pick a path upward. HP carries between stops; rest spots heal. The floor boss waits at the top.]', 'unlock'); }
     if (hiddenRevealed(n)) msg(`[Memory] You remember a hidden path on Floor ${n}.`, 'memory');
   }
@@ -653,7 +878,7 @@ export function startClimb(n) {
 export function endClimb() {
   const R = S.run; const c = R.map; if (!c) return;
   if (R.buffs.ember === c.n) delete R.buffs.ember;
-  if (R.buffs.mirror === c.n) delete R.buffs.mirror;
+  for (const k of ['mirror', 'antidote', 'lantern', 'hourglass', 'lens', 'phoenix']) if (R.buffs[k] === c.n) delete R.buffs[k];
   R.map = null; R.hp = null;
 }
 export function retreat() {
@@ -671,7 +896,7 @@ export function mapRevealed(n) { return !!mem(n) || !!S.run.cleared[n] || (S.met
 export function nextNodes() {
   const c = S.run.map; if (!c || !c.resolved) return [];
   const m = buildMap(c.n);
-  const ids = c.pos == null ? [...m.start] : [...m.nodes[c.pos].next];
+  const ids = (c.pos == null ? [...m.start] : [...m.nodes[c.pos].next]).filter((id) => !m.nodes[id].rubble);
   if (hiddenRevealed(c.n) && c.pos === m.nodes.h.from && !c.path.includes('h')) ids.push('h');
   return ids;
 }
@@ -681,14 +906,23 @@ export function mapView(n) {
   const curRow = c && c.pos ? m.nodes[c.pos].row : -1;
   const reveal = mapRevealed(n); const showHidden = hiddenRevealed(n);
   const mm = mem(n); const memRoute = (mm && mm.route) || []; const saved = S.run.routes[n] || [];
+  const mech = n > 12 ? mechOf(n) : null; const R = S.run;
+  const lit = !!(c && (R.buffs.lantern === n || R.buffs.lens === n));
+  const memVisited = (mm && mm.visited) || []; const seenVisited = (R.seen[n] && R.seen[n].visited) || [];
+  const adj = c ? (c.pos == null ? m.start : m.nodes[c.pos].next) : [];
   const nodes = Object.values(m.nodes).filter((x) => !x.hidden || showHidden).map((x) => {
     let state = 'locked';
     if (c && c.path.includes(x.id)) state = c.pos === x.id ? 'current' : 'visited';
     else if (next.includes(x.id)) state = 'available';
-    const known = reveal || x.type === 'boss' || x.row <= curRow + 1 || state !== 'locked';
-    return { ...x, state, known, memRoute: memRoute.includes(x.id), saved: saved.includes(x.id) };
+    let known = reveal || x.type === 'boss' || x.row <= curRow + 1 || state !== 'locked';
+    if (mech === 'dark' && !lit) known = x.type === 'boss' || x.row <= curRow + 1 || state !== 'locked' || memRoute.includes(x.id) || (x.hidden && showHidden);
+    let type = x.type;
+    const remembered = memVisited.includes(x.id) || seenVisited.includes(x.id) || R.cleared[n];
+    if (x.fake && !remembered && !lit && state !== 'visited' && state !== 'current') type = x.fake;
+    if (x.rubble) { const spotted = reveal || lit || adj.includes(x.id); type = 'rubble'; known = spotted; state = 'blocked'; }
+    return { ...x, type, realType: x.type, state, known, memRoute: memRoute.includes(x.id), saved: saved.includes(x.id) };
   });
-  return { ...m, nodes, climb: c };
+  return { ...m, nodes, climb: c, mech };
 }
 export const curNode = () => { const c = S.run.map; return c && c.pos ? buildMap(c.n).nodes[c.pos] : null; };
 
@@ -706,6 +940,7 @@ export function nodeRewards(n, node, o = {}) {
     case 'treasure': rw.gold = B.gold; add('g', range(1, 2)); add('f', 1); add('b', chance(0.15)); item(o.farm ? 0.08 : 0.35); break;
     case 'test': rw.xp = B.xp * 0.5; add('g', 1); break;
     case 'hidden': rw.gold = B.gold * 0.8; rw.xp = B.xp * 0.5; add('b', 1); add('g', 2); add('f', 2); break;
+    case 'echo': rw.gold = B.gold * 0.8; rw.xp = B.xp * 1.0; add('f', range(2, 3)); add('b', chance(o.farm ? 0.15 : 0.5)); break;
     case 'boss': if (o.farm) { rw.gold = (f.reward.gold || B.gold) * 0.6; rw.xp = f.reward.xp * 0.5; add('b', chance(0.2)); add('f', 2); item(0.15); } break;
     default: break;
   }
@@ -727,19 +962,31 @@ export function visitNode(id) {
   const R = S.run; const c = R.map;
   if (!c || R.pendingDeath || !nextNodes().includes(id)) return null;
   const node = buildMap(c.n).nodes[id];
-  c.pos = id; c.path.push(id); c.resolved = false;
+  c.pos = id; c.path.push(id); c.resolved = false; c.loot = null;
   const seen = seeFloor(c.n); seen.visited = [...new Set([...(seen.visited || []), id])];
   const out = { node, type: node.type };
+  if (node.fake) out.lie = node.fake;
+  const mech = c.n > 12 ? mechOf(c.n) : null;
+  const drain = mech === 'poison' && R.buffs.antidote !== c.n ? 0.04 : mech === 'collapse' ? 0.02 : 0;
+  if (drain && node.type !== 'rest') {
+    const max = playerStats().hp; const d = Math.round(max * drain); R.hp = Math.max(1, curHp() - d);
+    out.drain = { amt: d, why: mech === 'poison' ? 'Poison' : 'Falling stone' };
+  }
   switch (node.type) {
     case 'treasure': case 'gather': case 'hidden':
       out.rewards = grantNode(c.n, node); c.resolved = true;
-      if (node.type === 'hidden') { seen.hiddenFound = true; msg('[Hidden node] Your memories led you somewhere the System did not intend.', 'memory'); }
+      if (node.type === 'hidden') {
+        seen.hiddenFound = true; msg('[Hidden node] Your memories led you somewhere the System did not intend.', 'memory');
+        if (RUIN_FLOORS[c.n]) { out.ruin = RUIN_FLOORS[c.n]; grantClue(RUIN_FLOORS[c.n]); }
+        checkClassUnlocks();
+      }
+      if (node.type === 'treasure' && mech === 'greed') c.loot = out.rewards;
       break;
     case 'merchant': c.resolved = true; break;
     case 'boss':
       if (!R.cleared[c.n]) {
         const max = playerStats().hp; R.hp = Math.min(max, curHp() + Math.round(max * 0.25));
-        msg('[The Administrator lets you catch your breath. +25% HP. "I want this to be fair. Ish."]');
+        msg(c.n > 12 ? `[${floorDef(c.n).guardian} waits for you to catch your breath. +25% HP.]` : '[The Administrator lets you catch your breath. +25% HP. "I want this to be fair. Ish."]');
       } else if (floorDef(c.n).type !== 'combat') {
         out.rewards = finishReplay(c.n); out.replayDone = true;
       }
@@ -753,14 +1000,18 @@ export function visitNode(id) {
 function toFoes(list) { return buildEnemies({ enemies: list }, 1); }
 export function nodeFoes() {
   const c = S.run.map; const node = curNode(); if (!node) return [];
-  if (node.type === 'boss') return buildEnemies(floorDef(c.n));
-  return toFoes(nodeEnemies(c.n, node));
+  if (node.type === 'boss') return bossFoes(c.n);
+  if (node.type === 'echo') {
+    const k = (S.meta.echoes || 0);
+    return [copyOfYou(k ? `Echo of You (life ${Math.max(1, S.meta.regressions)})` : 'Echo of You', 0.8, 'echo', S.run.map ? S.run.map.n : 0)];
+  }
+  return [...toFoes(nodeEnemies(c.n, node)), ...zoneExtras(c.n, node.type)];
 }
-export function nodeOdds() { return estimate(buildParty(), nodeFoes(), {}, 40); }
+export function nodeOdds() { return estimate(buildParty(), nodeFoes(), fightOpts(S.run.map ? S.run.map.n : 1), 40); }
 function afterFight(res) {
   const R = S.run; const p = res.units.find((u) => u.id === 'player');
   R.hp = res.win ? Math.max(1, Math.ceil(p.hp)) : 0;
-  if (p.revived) { delete R.buffs.mirror; msg('[Mirror Draught shattered. You refused to die.]', 'memory'); }
+  if (p.revived) { if (R.buffs.phoenix === (R.map && R.map.n)) delete R.buffs.phoenix; else delete R.buffs.mirror; msg('[Your draught shattered. You refused to die.]', 'memory'); }
   if (R.buffs.tonic > 0) R.buffs.tonic--;
   if (R.buffs.ward > 0) R.buffs.ward--;
 }
@@ -768,21 +1019,37 @@ export function fightNode() {
   const R = S.run; const c = R.map;
   if (!c || c.resolved || R.pendingDeath) return null;
   const node = curNode();
-  if (!['fight', 'elite', 'boss'].includes(node.type)) return null;
+  if (!['fight', 'elite', 'boss', 'echo'].includes(node.type)) return null;
   if (node.type === 'boss' && !R.cleared[c.n]) return fight(c.n);
-  const res = simulate(buildParty(), nodeFoes(), {});
+  const pre = [];
+  if (node.type === 'echo') pre.push('A figure steps out of the dust wearing your face, your stance, your scars. One of the lives you lost.');
+  const res = simulate(buildParty(), nodeFoes(), fightOpts(c.n));
   afterFight(res);
   let rewards = null; let ejected = false;
-  const n = c.n;
+  const n = c.n; const mech = n > 12 ? mechOf(n) : null;
   if (res.win) {
     if (node.type === 'boss') rewards = finishReplay(n);
-    else { rewards = grantNode(n, node); c.resolved = true; }
+    else {
+      rewards = grantNode(n, node); c.resolved = true;
+      if (mech === 'greed') c.loot = rewards;
+      if (node.type === 'echo') { S.meta.echoes = (S.meta.echoes || 0) + 1; msg(`[Echo defeated (${S.meta.echoes}). It smiles before it fades. "Do better than me."]`, 'memory'); checkClassUnlocks(); }
+      if (node.type === 'elite' && mech === 'corrupt') { R.corruption = (R.corruption || 0) + 1; msg(`[Corruption +1 (${R.corruption}). The crusade's zeal seeps into you: -5% max HP, +5% damage per stack.]`, 'danger'); }
+    }
   } else if (c.replay) {
     endClimb(); ejected = true;
     msg('[Defeated. You are thrown out of the replay. No death: this floor already belongs to you.]', 'danger');
   } else die(n, 'combat');
   save(); changed();
-  return { ...res, pre: [], rewards, ejected };
+  return { ...res, pre, rewards, ejected, canTakeAll: !!(c.loot && R.map) };
+}
+// Gilded Market: double the last loot for +1 Greed
+export function canTakeAll() { const c = S.run.map; return !!(c && c.loot && !c.loot.taken && c.resolved); }
+export function takeAll() {
+  const R = S.run; const c = R.map; if (!canTakeAll()) return null;
+  const l = c.loot; l.taken = true;
+  const rw = applyRewards({ gold: l.gold, xp: l.xp, mats: { ...l.mats }, items: [] });
+  addGreed(1, 'You took it all.');
+  c.loot = null; save(); changed(); return rw;
 }
 function finishReplay(n) {
   const R = S.run; const f = floorDef(n); const B = nodeBase(n);
@@ -816,26 +1083,35 @@ export function chooseDilemma(i) {
   const R = S.run; const c = R.map; const node = curNode();
   if (!c || c.resolved || !node || node.type !== 'test') return null;
   const t = TESTS[node.test]; const opt = t.options[i]; if (t.kind !== 'dilemma' || !opt) return null;
-  const B = nodeBase(c.n); const e = opt.eff; const max = playerStats().hp;
-  const rw = { gold: 0, xp: 0, mats: {}, items: [] }; const notes = [];
-  if (e.gold > 0) rw.gold = B.gold * e.gold;
-  if (e.gold < 0) { const cost = Math.min(R.gold, Math.round(B.gold * -e.gold)); R.gold -= cost; notes.push(`-${cost} gold`); }
-  if (e.xp) rw.xp = B.xp * 0.5 * e.xp;
-  if (e.mat) rw.mats[FLOOR_MATS[c.n][e.mat[0]]] = e.mat[1];
-  if (e.heal) { R.hp = Math.min(max, curHp() + Math.round(max * e.heal)); notes.push(`+${Math.round(max * e.heal)} HP`); }
-  if (e.hurt) { const d = Math.round(max * e.hurt); R.hp = Math.max(1, curHp() - d); notes.push(`-${d} HP`); }
+  const { rw, notes } = applyEff(c.n, opt.eff);
   S.meta.testMem[node.test] = { ...(S.meta.testMem[node.test] || {}), choice: i };
   c.resolved = true;
   applyRewards(rw); rw.notes = notes;
   save(); changed();
   return { ok: true, rewards: rw };
 }
+// Shared effect handler for dilemmas and generated choices
+function applyEff(n, e) {
+  const R = S.run; const B = nodeBase(n); const max = playerStats().hp;
+  const rw = { gold: 0, xp: 0, mats: {}, items: [] }; const notes = [];
+  if (e.gold > 0) rw.gold = B.gold * e.gold;
+  if (e.gold < 0) { const cost = Math.min(R.gold, Math.round(B.gold * -e.gold)); R.gold -= cost; notes.push(`-${cost} gold`); }
+  if (e.xp) rw.xp = B.xp * 0.5 * e.xp;
+  if (e.mat) rw.mats[FLOOR_MATS[n][e.mat[0]]] = e.mat[1];
+  if (e.heal) { R.hp = Math.min(max, curHp() + Math.round(max * e.heal)); notes.push(`+${Math.round(max * e.heal)} HP`); }
+  if (e.hurt) { const d = Math.round(max * e.hurt); R.hp = Math.max(1, curHp() - d); notes.push(`-${d} HP`); }
+  if (e.greed) { addGreed(e.greed, ''); notes.push(`+${e.greed} Greed`); }
+  if (e.corrupt) { R.corruption = (R.corruption || 0) + e.corrupt; notes.push(`+${e.corrupt} Corruption`); }
+  if (e.cleanse) { R.corruption = 0; notes.push('Corruption cleansed'); }
+  return { rw, notes };
+}
 export function restNode(choice) {
   const R = S.run; const c = R.map; const node = curNode();
   if (!c || c.resolved || !node || node.type !== 'rest') return null;
   const max = playerStats().hp; let text;
   if (choice === 'heal') { const h = Math.round(max * 0.4); R.hp = Math.min(max, curHp() + h); text = `You sleep on cold stone. +${h} HP.`; }
-  else if (STATS.includes(choice)) { const g = 2 + Math.floor(c.n / 3); R.stats[choice] += g; text = `You train until your hands shake. +${g} ${STAT_NAMES[choice]}.`; }
+  else if (choice === 'cleanse') { if (!(R.corruption > 0)) return null; R.corruption = 0; text = 'You pray, or something like it. The zeal drains out of you. Corruption cleansed.'; }
+  else if (STATS.includes(choice)) { const g = 2 + Math.floor(Math.min(c.n, 12) / 3); R.stats[choice] += g; text = `You train until your hands shake. +${g} ${STAT_NAMES[choice]}.`; }
   else return null;
   c.resolved = true;
   save(); changed();
@@ -907,7 +1183,7 @@ export function brew(id) {
   msg(`[Brewed: ${c.name}]`);
   save(); changed(); return true;
 }
-export const needsClimb = (id) => ['salve', 'ember', 'mirror'].includes(id);
+export const needsClimb = (id) => CLIMB_CONS.includes(id);
 export function useCons(id) {
   const R = S.run; const c = CONSUMABLES[id];
   if (!c || !(R.cons[id] > 0)) return false;
@@ -919,6 +1195,12 @@ export function useCons(id) {
   if (id === 'greed') R.buffs.greed = (R.buffs.greed || 0) + 5;
   if (id === 'ember') R.buffs.ember = R.map.n;
   if (id === 'mirror') R.buffs.mirror = R.map.n;
+  if (id === 'antidote') { R.buffs.antidote = R.map.n; R.hp = Math.min(max, curHp() + Math.round(max * 0.2)); }
+  if (id === 'lantern') R.buffs.lantern = R.map.n;
+  if (id === 'hourglass') R.buffs.hourglass = R.map.n;
+  if (id === 'lens') R.buffs.lens = R.map.n;
+  if (id === 'phoenix') R.buffs.phoenix = R.map.n;
+  if (id === 'salt') { if (!(R.corruption > 0)) { msg('[You are not corrupted. Yet.]', 'snark'); changed(); return false; } R.corruption = 0; }
   R.cons[id]--;
   msg(`[Used: ${c.name}]`);
   save(); changed(); return true;
@@ -930,6 +1212,8 @@ export function buffList() {
   if (b.greed > 0) out.push(`Lure ×${b.greed}`);
   if (R.map && b.ember === R.map.n) out.push('Ember');
   if (R.map && b.mirror === R.map.n) out.push('Mirror');
+  for (const [k, l] of [['antidote', 'Antidote'], ['lantern', 'Lantern'], ['hourglass', 'Hourglass'], ['lens', 'Lens'], ['phoenix', 'Phoenix']]) if (R.map && b[k] === R.map.n) out.push(l);
+  if (R.corruption > 0) out.push(`Corruption ×${R.corruption}`);
   return out;
 }
 
@@ -943,18 +1227,18 @@ export function craftKey(n) {
   save(); changed(); return true;
 }
 export const rematchFoes = (n) => toFoes(rematchEnemies(n));
-export function rematchOdds(n) { return estimate(buildParty(true), rematchFoes(n), {}, 40); }
+export function rematchOdds(n) { return estimate(buildParty(true), rematchFoes(n), fightOpts(n, false), 40); }
 export function rematch(n) {
   const R = S.run;
   if (!R.cleared[n] || !(R.keys[n] > 0) || R.map || R.pendingDeath) return null;
   R.keys[n]--;
-  const res = simulate(buildParty(true), rematchFoes(n), {});
+  const res = simulate(buildParty(true), rematchFoes(n), fightOpts(n, false));
   if (R.buffs.tonic > 0) R.buffs.tonic--;
   if (R.buffs.ward > 0) R.buffs.ward--;
   let rewards = null;
   if (res.win) {
     const FM = FLOOR_MATS[n]; const f = floorDef(n); const B = nodeBase(n);
-    const it = genItem(Math.min(14, n + 2), 'epic');
+    const it = genItem(Math.min(102, n + 2), 'epic');
     rewards = applyRewards({ gold: (f.reward.gold || B.gold) * 3, xp: f.reward.xp * 1.5, mats: { [FM.b]: 3, [FM.f]: 4, [FM.g]: 2 }, items: [it] });
     msg(`[Rematch won: ${THEMES_GUARD(n)} drops bonus loot.]`, 'clear');
   } else msg('[Rematch lost. The guardian lets you crawl away. The key is gone.]', 'danger');
@@ -967,7 +1251,7 @@ const THEMES_GUARD = (n) => W.THEMES[n].guardian;
 export function bondLevel(id) { const x = S.run.bond[id] || 0; let l = 0; for (let i = 1; i < BOND_LEVELS.length; i++) if (x >= BOND_LEVELS[i]) l = i; return l; }
 export function giftValue(cid, matId) {
   const m = MATERIALS[matId]; const p = GIFT_PREFS[cid];
-  const v = { g: 1, f: 2, b: 6 }[m.kind] * (1 + 0.3 * (m.floor - 1)) * (p.kind === m.kind ? 2 : 1) * (p.floors.includes(m.floor) ? 1.5 : 1);
+  const v = { g: 1, f: 2, b: 6 }[m.kind] * (1 + 0.3 * (Math.min(15, m.floor) - 1)) * (p.kind === m.kind ? 2 : 1) * (p.floors.includes(m.floor) ? 1.5 : 1);
   return Math.max(1, Math.round(v));
 }
 export function giftMat(cid, matId) {
@@ -1000,7 +1284,10 @@ function die(n, cause) {
 export function rpPreview() {
   const R = S.run;
   const best = Math.max(0, ...Object.keys(R.cleared).filter((k) => R.cleared[k]).map(Number));
-  return Math.max(1, best + Math.floor(R.level / 4));
+  // higher floors are worth much more: best + best^2/40
+  let g = Math.max(1, best + Math.floor((best * best) / 40) + Math.floor(R.level / 4));
+  if (R.ending) g = Math.round(g * (R.ending.doom ? 1.5 : 2));
+  return g;
 }
 
 export function regress(reason = 'choice') {
@@ -1021,10 +1308,11 @@ export function regress(reason = 'choice') {
   const remembered = [];
   for (const [id, c] of Object.entries(R.comps)) if (c.joined) { M.compLives[id] = (M.compLives[id] || 0) + 1; remembered.push(COMPANIONS[id].name); }
   M.regressions++; M.rp += gain; M.rpTotal += gain;
+  if (R.ending && !R.ending.doom) M.cycles = (M.cycles || 0) + 1;
   unlock('regress');
   S.run = newRun(M);
   S.log = [];
-  msg(reason === 'death' ? '[Death confirmed. Regression initiated.]' : '[Voluntary regression accepted. Bold.]', 'memory');
+  msg(reason === 'death' ? '[Death confirmed. Regression initiated.]' : reason === 'doom' ? '[The world ended. Regression forced. You remember the fire.]' : reason === 'ending' ? '[A new cycle begins. The tower is different this time. You are too.]' : '[Voluntary regression accepted. Bold.]', 'memory');
   msg(`[You have been selected. Again.]`);
   msg(`[Memories preserved: ${floorsRemembered} floor${floorsRemembered === 1 ? '' : 's'}. Regression Points +${gain}.]`, 'memory');
   if (remembered.length) msg(`[${remembered.join(', ')} will not remember you. Not fully.]`, 'memory');
@@ -1049,3 +1337,141 @@ export function buyTalent(id) {
 }
 
 export { STATS, STAT_NAMES, SKILLS, CLASSES, COMPANIONS, FLOORS, CHOICES, TALENTS, RARITIES };
+
+// ---------- v3: the throne, doomsday and endings ----------
+export const KEYSTONE_COST = { archiveSeal: 1, rotPearl: 1, lanternHeart: 1, chronoCore: 1, titheCrown: 1, zealotBrand: 1, prophetHalo: 1, builderSigil: 1, crownFragment: 1 };
+export function keystoneStatus() {
+  const M = S.meta; const ruins = ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'].every((k) => M.clues[k]);
+  return { known: !!M.clues.r10, ruins, dm3: !!M.clues.dm3, mats: hasMats(KEYSTONE_COST), have: !!S.run.keystone };
+}
+export function craftKeystone() {
+  const R = S.run; const k = keystoneStatus();
+  if (!k.known || k.have) return false;
+  if (!k.ruins || !k.dm3) { msg('[The keystone crumbles in your hands. It won\'t hold without the whole story: every ruin, and the builders\' end.]', 'danger'); changed(); return false; }
+  if (!k.mats) { msg('[Not enough materials: one trophy from every zone past the first.]', 'snark'); changed(); return false; }
+  spendMats(KEYSTONE_COST); R.keystone = true;
+  msg('[Forged: Charter Keystone. "The Tower shall serve, not rule."]', 'loot-legendary');
+  save(); changed(); return true;
+}
+const strongBonds = () => activeComps().filter((id) => bondLevel(id) >= 3 || (S.run.comps[id].trust || 0) >= 8).length;
+export function throneOptions() {
+  const M = S.meta; const R = S.run; const c = M.clues;
+  const name = c.g1 && c.g2 && c.g3; const seals = ['s1', 's2', 's3', 's4', 's5'].every((k) => c[k]);
+  return [
+    { id: 'claim', label: 'Claim the throne', ok: true, hint: 'Take the power. Everything you climbed for.' },
+    { id: 'name', label: `Speak his name${name ? `: "${TRUE_NAME}"` : ''}`, ok: !!(name && seals), hint: name ? (seals ? 'Then turn the five seals.' : 'You know his name, but you hold too few seal fragments.') : 'You don\'t know his name.' },
+    { id: 'keystone', label: 'Set the Charter Keystone', ok: !!R.keystone, hint: R.keystone ? 'Change what the tower is for.' : (c.r10 ? 'You haven\'t forged the keystone this life.' : 'There is a slot beside the throne. It is empty.') },
+    { id: 'refuse', label: 'Refuse regression and sit the throne', ok: !!(c.dm2 && c.g4 && c.g5), hint: c.dm2 && c.g4 && c.g5 ? 'One life. No loops. Take his place, and end the cycle.' : 'The throne would just make you the next prisoner. You don\'t understand his loops yet.' },
+  ];
+}
+export function throneHints() {
+  const M = S.meta; if (!M.clues.dm1) return [];
+  const h = ['The world ends when the throne is claimed with hungry hands. There must be other ways to sit here.'];
+  if (!(M.clues.g1 && M.clues.g2 && M.clues.g3)) h.push('The System had a name once. It slips out in pieces: in the Archive, after the Mother of Rot, after Chronarch Vex.');
+  h.push('Seal fragments drop from the bosses of Floors 20, 40, 60, 80 and 90. The doomsday showed the order they break.');
+  if (M.clues.r10) h.push('The Charter Keystone needs every ruin, a trophy from every zone, and the memory of how the builders ended.');
+  else h.push('Hidden paths in every zone hold the builders\' ruins. The last one is near the very top.');
+  if (M.clues.dm2) h.push('To take his place without becoming him, you must understand his loops (Floors 70 and 90) and refuse the gift that tortured him.');
+  h.push('Every path is weighed against your Greed. Empty hands go further.');
+  return h;
+}
+function epilogue() {
+  const R = S.run; const out = [];
+  for (const [id, c] of Object.entries(R.comps)) {
+    if (!c.joined) continue; const n = COMPANIONS[id].name;
+    if (c.gone === 'sacrificed') out.push(`You think of ${n}, who stepped onto an altar so you could get here.`);
+    else if (c.gone === 'betrayed') out.push(`${n} is somewhere in the world, still counting exits. Maybe one day she\'ll stop running.`);
+    else if (c.gone === 'defected') out.push(`${n} got rich. He sends a letter, years later: "Was it worth it? Asking for me."`);
+    else if (c.gone) out.push(`${n} is not here.`);
+    else if (bondLevel(id) >= 3) out.push(`${n} stays beside you. Of course they do.`);
+    else out.push(`${n} nods at you, and goes their own way.`);
+  }
+  return out;
+}
+function finishThrone(id, extra = []) {
+  const R = S.run; const M = S.meta; const E = ENDINGS[id];
+  const doom = E.path === 'doom';
+  M.endings[id] = (M.endings[id] || 0) + 1;
+  const lines = [...extra, ...E.lines];
+  if (doom) {
+    M.dooms = (M.dooms || 0) + 1;
+    grantClue('dm1', true);
+    if (M.dooms >= 2) grantClue('dm2', true);
+    if (M.dooms >= 3 || (R.greed || 0) >= 15) grantClue('dm3', true);
+  } else lines.push(...epilogue());
+  R.throne = { stage: 'done', choice: id };
+  R.ending = { id, doom, name: E.name, path: E.path, lines, greed: R.greed || 0 };
+  msg(`[${doom ? 'DOOMSDAY' : 'ENDING'}: ${E.name}]`, doom ? 'danger' : 'hidden');
+  save(); changed();
+  return R.ending;
+}
+export function claimThrone() {
+  const R = S.run; if (!R.throne || R.throne.stage !== 'choose') return null;
+  const M = S.meta;
+  const id = (R.greed || 0) >= 15 ? 'doom_ripe' : (M.dooms || 0) === 0 ? 'doom_hunger' : 'doom_again';
+  return finishThrone(id);
+}
+export function speakName(order) {
+  const R = S.run; if (!R.throne || R.throne.stage !== 'choose') return null;
+  const o = throneOptions().find((x) => x.id === 'name'); if (!o.ok) return null;
+  const right = Array.isArray(order) && order.length === 5 && order.every((k, i) => k === SEAL_ORDER[i]);
+  const pre = [`You say it out loud: "${TRUE_NAME}." The blue windows freeze.`, `You turn the seals: ${(order || []).map((k) => SIGILS[k] ? SIGILS[k].name : '?').join(', ')}.`];
+  if (!right) return finishThrone('doom_wrongseal', pre);
+  if ((R.greed || 0) > 5) return finishThrone('doom_greed', pre);
+  const M = S.meta;
+  if (M.clues.dm2 && strongBonds() >= 2) return finishThrone('dawn');
+  if (M.clues.dm2) return finishThrone('quietfall');
+  return finishThrone('unforgiven');
+}
+export function setKeystone() {
+  const R = S.run; if (!R.throne || R.throne.stage !== 'choose' || !R.keystone) return null;
+  const g = R.greed || 0;
+  if (g > 10) return finishThrone('doom_greed', ['You set the keystone. It cracks under the weight of everything you took.']);
+  if (g <= 5 && activeComps().includes('iyeon') && S.meta.clues.c2) return finishThrone('lighthouse');
+  if (g <= 5) return finishThrone('garden');
+  return finishThrone('kindercage');
+}
+export function refuseRegression() {
+  const R = S.run; if (!R.throne || R.throne.stage !== 'choose') return null;
+  if (!throneOptions().find((x) => x.id === 'refuse').ok) return null;
+  const g = R.greed || 0;
+  if (g > 8) return finishThrone('doom_greed', ['You sit. The tower pours hunger into you, and finds plenty already there.']);
+  if (g <= 3 && strongBonds() >= 3) return finishThrone('lastadmin');
+  if (g <= 3) return finishThrone('lonelywatch');
+  return finishThrone('hollowcrown');
+}
+// After a doomsday: forced regression. After a true ending: begin a new cycle (same thing, better reward).
+export function endingContinue() {
+  const R = S.run; if (!R.ending) return null;
+  return regress(R.ending.doom ? 'doom' : 'ending');
+}
+export function endingsFound() { return Object.keys(S.meta.endings || {}); }
+export function journal() {
+  const M = S.meta; const st = loreStage();
+  const stages = ['worship', 'cracks', 'truth']; const upto = stages.indexOf(st);
+  const lore = stages.slice(0, upto + 1).map((k) => LORE[k]);
+  const cats = {};
+  for (const [id, c] of Object.entries(CLUES)) {
+    (cats[c.cat] = cats[c.cat] || { name: CLUE_CATS[c.cat], items: [] }).items.push({ id, found: !!M.clues[id], name: M.clues[id] ? c.name : '???', text: M.clues[id] ? c.text : c.hint });
+  }
+  const found = Object.keys(M.clues).length;
+  return { stage: st, lore, cats, found, total: Object.keys(CLUES).length, greed: S.run.greed || 0, endings: Object.keys(ENDINGS).map((id) => ({ id, name: M.endings[id] ? ENDINGS[id].name : '???', path: ENDINGS[id].path, found: !!M.endings[id], times: M.endings[id] || 0 })), trueFound: TRUE_ENDINGS.filter((k) => M.endings[k]).length, trueTotal: TRUE_ENDINGS.length, hints: throneHints() };
+}
+
+// ---------- debug helpers (only exposed when ?debug=1) ----------
+export const debug = {
+  jump(n) {
+    const R = S.run; if (R.phase !== 'play') return false;
+    endClimb(); R.pendingDeath = null;
+    for (let k = 1; k < n; k++) { R.cleared[k] = true; seeFloor(k).cleared = true; if (!R.routes[k]) R.routes[k] = defaultRoute(k); }
+    R.floor = n; R.top = Math.max(R.top || 0, n - 1); R.blessOffer = null; S.meta.bestFloor = Math.max(S.meta.bestFloor, n - 1);
+    for (const k of ['tower', 'skills', 'shop', 'farm', 'regress', 'party', 'craft', 'journal', 'maps']) unlock(k);
+    msg(`[DEBUG] Jumped to Floor ${n}.`, 'hidden'); save(); changed(); return true;
+  },
+  clue(id) { if (id === 'all') { for (const k of Object.keys(CLUES)) grantClue(k, true); } else grantClue(id); save(); changed(); return true; },
+  greed(v) { S.run.greed = v; save(); changed(); return true; },
+  god(mult = 50) { const R = S.run; for (const k of STATS) R.stats[k] += 200 * mult; save(); changed(); return true; },
+  join(id, bond = 3) { join(id, 5); S.run.bond[id] = BOND_LEVELS[bond]; save(); changed(); return true; },
+  mats(q = 20) { for (const id of Object.keys(MATERIALS)) S.run.mats[id] = matCount(id) + q; unlock('craft'); save(); changed(); return true; },
+};
+export { ZONES, CLUES, ENDINGS, TRUE_ENDINGS, SIGILS, SEAL_ORDER, TRUE_NAME, zoneOf, zoneDef, mechOf, ZONE_BOSS_FLOORS };

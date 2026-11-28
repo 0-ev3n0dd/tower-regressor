@@ -10,9 +10,10 @@ function statOf(u, key) {
   return v;
 }
 
-function dmgCalc(att, def, base, rng, pierce) {
+function dmgCalc(att, def, base, rng, pierce, K = 60) {
   const d = pierce ? 0 : statOf(def, 'def');
-  let dmg = base * (0.9 + rng() * 0.2) * (60 / (60 + d * 2.2));
+  // Armour softens hits. K grows with the floor past 12 (opts.armorK), so DEF has to keep pace with the tower.
+  let dmg = base * (0.9 + rng() * 0.2) * (K / (K + d * 2.2));
   let crit = false;
   if (rng() < att.crit) { dmg *= 1.6; crit = true; }
   return { dmg: Math.max(1, Math.round(dmg)), crit };
@@ -20,6 +21,7 @@ function dmgCalc(att, def, base, rng, pierce) {
 
 export function simulate(party, enemies, opts = {}) {
   const rng = opts.rng || Math.random;
+  const armorK = opts.armorK || 60;
   const units = [...party, ...enemies].map((u) => ({
     ...u, buffs: [], shield: 0, taunt: 0, gauge: rng() * 40,
     skills: (u.skills || []).map((s) => ({ ...s, cdLeft: 0 })),
@@ -46,12 +48,12 @@ export function simulate(party, enemies, opts = {}) {
 
   const hit = (att, t, base, label, pierce) => {
     if (t.eva && rng() < statOf(t, 'eva')) { push(`${t.name} ${vb(t, 'dodge')} ${att.id === 'player' ? 'your' : att.name + '\'s'} ${/^uses? /.test(label) ? label.replace(/^uses? /, '') : 'attack'}.`, 'miss'); return 0; }
-    const { dmg, crit } = dmgCalc(att, t, base, rng, pierce);
+    const { dmg, crit } = dmgCalc(att, t, base, rng, pierce, armorK);
     let d = dmg;
     if (t.shield > 0) { const ab = Math.min(t.shield, d); t.shield -= ab; d -= ab; }
     t.hp -= d;
     push(`${att.name} ${label} → ${t.name} -${dmg}${crit ? ' CRIT!' : ''}${dmg !== d ? ' (shielded)' : ''}`, crit ? 'crit' : att.side === 'party' ? 'hit' : 'hurt');
-    if (t.hp <= 0 && t.revive) { t.revive = false; t.revived = true; t.hp = Math.round(t.maxHp * 0.3); push(`[Mirror Draught] ${t.name} ${vb(t, 'refuse')} to fall. +${t.hp} HP`, 'memory'); return dmg; }
+    if (t.hp <= 0 && t.revive) { t.revive = false; t.revived = true; t.hp = Math.round(t.maxHp * (t.reviveAt || 0.3)); push(`[${t.reviveAt > 0.3 ? 'Phoenix' : 'Mirror'} Draught] ${t.name} ${vb(t, 'refuse')} to fall. +${t.hp} HP`, 'memory'); return dmg; }
     if (t.hp <= 0) push(`${t.name} ${vb(t, 'fall')}.`, t.side === 'party' ? 'down' : 'kill');
     return dmg;
   };
@@ -128,6 +130,9 @@ export function simulate(party, enemies, opts = {}) {
     }
   };
 
+  // Speed has a ceiling: nobody acts more than 3 times per average opponent turn.
+  const avgSpd = (side) => { const l = units.filter((u) => u.side === side); return l.reduce((a, u) => a + u.spd, 0) / Math.max(1, l.length); };
+  for (const u of units) u.spdCap = 3 * avgSpd(u.side === 'party' ? 'enemy' : 'party');
   push(`[Battle start] ${party.map((p) => p.name).join(', ')} vs ${enemies.map((e) => e.name).join(', ')}`, 'sys');
   let actions = 0;
   const max = opts.maxActions || 400;
@@ -135,9 +140,9 @@ export function simulate(party, enemies, opts = {}) {
   while (P.hp > 0 && alive('party').length && alive('enemy').length && actions < max) {
     // advance gauges to next actor
     const living = units.filter((u) => u.hp > 0);
-    let next = null;
+    let next = living.filter((u) => u.gauge >= 100).sort((a, b) => b.gauge - a.gauge)[0] || null;
     while (!next) {
-      for (const u of living) u.gauge += statOf(u, 'spd');
+      for (const u of living) u.gauge += Math.min(statOf(u, 'spd'), u.spdCap || 1e9);
       next = living.filter((u) => u.gauge >= 100).sort((a, b) => b.gauge - a.gauge)[0];
     }
     next.gauge -= 100;
@@ -155,6 +160,10 @@ export function simulate(party, enemies, opts = {}) {
         if (p.hp <= 0) push('You fall.', 'down');
         continue;
       }
+    }
+    if (opts.enrage && actions % opts.enrage.every === 0) {
+      for (const e of alive('enemy')) e.buffs.push({ stat: 'atk', amt: opts.enrage.amt, turns: 9999 });
+      if (actions <= opts.enrage.every * 6) push(`[Time Pressure] The enemies speed up. +${Math.round(opts.enrage.amt * 100)}% ATK`, 'danger');
     }
     act(next);
   }

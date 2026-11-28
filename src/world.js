@@ -1,5 +1,6 @@
 // Floor maps, floor materials, recipes, consumables, keys. Pure data + deterministic generators.
 import { FLOORS } from './data.js';
+import { ZONES, zoneOf, mechOf, refStats, ZONE_TESTS, zoneFloorTests, ZONE_GEAR, NEW_GIFT_PREFS, TUNE } from './zones.js';
 
 // ---------- materials (3 per floor: gathered, fought for, trophy) ----------
 // kind: g = gathered (gathering/treasure spots), f = fought for (fights/elites), b = trophy (elite/boss/hidden)
@@ -24,6 +25,14 @@ for (const [n, list] of MAT_DEFS) {
   FLOOR_MATS[n] = {};
   list.forEach(([id, name, desc], i) => { MATERIALS[id] = { id, name, desc, floor: n, kind: kinds[i] }; FLOOR_MATS[n][kinds[i]] = id; });
 }
+// v3: zone materials (zones 2-10) are shared by every floor of the zone past Floor 12
+for (const z of ZONES) {
+  if (!z.mats) continue;
+  const kinds = ['g', 'f', 'b']; const ids = {};
+  z.mats.forEach(([id, name, desc], i) => { MATERIALS[id] = { id, name, desc, floor: z.from + 4, zone: z.z, kind: kinds[i] }; ids[kinds[i]] = id; });
+  for (let n = Math.max(13, z.from); n <= z.to; n++) FLOOR_MATS[n] = ids;
+}
+export const zoneMats = (z) => FLOOR_MATS[Math.max(13, ZONES[z - 1].from)] || FLOOR_MATS[12];
 export const KIND_LABEL = { g: 'gathered', f: 'combat drop', b: 'trophy' };
 const M = (n, k) => FLOOR_MATS[n][k];
 
@@ -71,7 +80,9 @@ export const TESTS = {
   t12a: { kind: 'riddle', title: 'System Prompt', q: '[Query] What can run but never walks, has a mouth but never talks?', options: ['A river', 'A program', 'A ghost', 'A clock'], answer: 0 },
   t12b: { kind: 'dilemma', title: 'Corrupted Window', q: 'A glitched System window offers: [Accept] [Accept].', options: [{ t: '[Accept] (+code, -HP)', eff: { mat: ['f', 4], hurt: 0.15 } }, { t: '[Accept] (+fragments)', eff: { mat: ['g', 4] } }] },
 };
-export const floorTests = (n) => [`t${n}a`, `t${n}b`];
+Object.assign(TESTS, ZONE_TESTS);
+export const floorTests = (n) => (n > 12 ? zoneFloorTests(n) : [`t${n}a`, `t${n}b`]);
+for (const z of ZONES) if (z.minions) for (let n = Math.max(13, z.from); n <= z.to; n++) THEMES[n] = { minions: z.minions, elite: z.elite, guardian: FLOORS[n - 1].guardian };
 
 // ---------- deterministic map generator ----------
 function mulberry32(a) {
@@ -87,6 +98,8 @@ export const NODE_TYPES = {
   gather: { ico: '✿', label: 'Gathering', t: 10 },
   hidden: { ico: '◈', label: 'Hidden', t: 10 },
   boss: { ico: '♛', label: 'Boss', t: 25 },
+  echo: { ico: '◐', label: 'Echo', t: 20 },
+  rubble: { ico: '▦', label: 'Rubble', t: 0 },
 };
 
 const mapCache = {};
@@ -165,14 +178,49 @@ export function buildMap(n) {
   const hidden = { id: 'h', row: h, lane: hl, type: 'hidden', hidden: true, next: [child.id], from: parent.id };
   nodes.h = hidden;
   const map = { n, rows, lanes, nodes, start: grid[0].map((a) => a.id), grid: grid.map((r) => r.map((a) => a.id)) };
+  if (n > 12) zoneTwist(map, grid, rnd, mechOf(n));
   mapCache[n] = map;
   return map;
 }
 
-// A default route (used for save migration): always take the first option.
+// Zone mechanics that change the map itself (seeded, so still fixed per floor)
+function zoneTwist(map, grid, rnd, mech) {
+  const mid = []; for (let r = 1; r < grid.length; r++) for (const a of grid[r]) mid.push(a);
+  if (mech === 'echo') {
+    const c = mid.filter((a) => a.type === 'fight' && a.row >= 2);
+    const a = c.length ? c[Math.floor(rnd() * c.length)] : mid.find((x) => x.row >= 2) || mid[0];
+    a.type = 'echo';
+  }
+  if (mech === 'lies') {
+    const c = mid.filter((a) => a.type === 'fight' || a.type === 'elite');
+    for (let i = 0; i < 3 && c.length; i++) { const a = c.splice(Math.floor(rnd() * c.length), 1)[0]; a.fake = a.type === 'elite' ? 'rest' : 'treasure'; }
+  }
+  if (mech === 'collapse') {
+    const h = map.nodes.h; const c = mid.filter((a) => a.row < grid.length - 1 && !['rest', 'merchant'].includes(a.type) && a.id !== h.from && !h.next.includes(a.id)); let made = 0;
+    while (c.length && made < 3) {
+      const a = c.splice(Math.floor(rnd() * c.length), 1)[0];
+      a.rubble = true;
+      if (pathsOk(map)) made++; else a.rubble = false;
+    }
+  }
+}
+// every open node is reachable from an open start and can still reach the boss
+function pathsOk(map) {
+  const N = map.nodes; const open = (id) => !N[id].rubble;
+  const reach = new Set(); const stack = map.start.filter(open);
+  if (!stack.length) return false;
+  while (stack.length) { const id = stack.pop(); if (reach.has(id)) continue; reach.add(id); for (const x of N[id].next) if (open(x)) stack.push(x); }
+  const good = new Set(['boss']);
+  const ids = Object.keys(N).filter((id) => id !== 'h' && id !== 'boss').sort((a, b) => N[b].row - N[a].row);
+  for (const id of ids) if (open(id) && N[id].next.some((x) => good.has(x))) good.add(id);
+  return ids.every((id) => !open(id) || (reach.has(id) && good.has(id)));
+}
+export const openNext = (node, map) => node.next.filter((id) => !map.nodes[id].rubble);
+
+// A default route (used for save migration): always take the first open option.
 export function defaultRoute(n) {
-  const m = buildMap(n); const route = [m.start[0]];
-  while (route[route.length - 1] !== 'boss') route.push(m.nodes[route[route.length - 1]].next[0]);
+  const m = buildMap(n); const route = [m.start.find((id) => !m.nodes[id].rubble)];
+  while (route[route.length - 1] !== 'boss') route.push(openNext(m.nodes[route[route.length - 1]], m)[0]);
   return route;
 }
 
@@ -189,8 +237,25 @@ for (let n = 1; n <= 12; n++) {
   if (n > 3) cost[M(n - 3, 'g')] = 3;
   GEAR_RECIPES[n] = { n, slot: SLOTS[(n - 1) % 3], name: GEAR_NAMES[n], cost, gold: Math.round(30 * Math.pow(n, 1.5)) };
 }
+// zones 2-10: three recipes per zone, needing the previous zone's materials too
+const ZM = (z, k) => (z <= 1 ? FLOOR_MATS[12][k] : zoneMats(z)[k]);
+for (let z = 2; z <= 10; z++) {
+  [10 * z - 6, 10 * z - 3, 10 * z].forEach((n, i) => {
+    const cost = { [ZM(z, 'g')]: 6 + i * 2, [ZM(z, 'f')]: 4 + i * 2, [ZM(z, 'b')]: 1 + i, [ZM(z - 1, 'f')]: 4 + i, [ZM(z - 1, 'g')]: 3 + i };
+    if (z === 2) cost[FLOOR_MATS[11].f] = 3;
+    GEAR_RECIPES[n] = { n, slot: SLOTS[i], name: ZONE_GEAR[z][i], cost, gold: Math.round(30 * Math.pow(12, 1.5) * Math.pow(TUNE.rewG, n - 12)) };
+  });
+}
+// gear power: linear to Floor 12, then grows per floor like the tower does
+export const tierMult = (t) => (t <= 12 ? 1 : Math.pow(1.03, t - 12));
+export const gearBase = (t) => (2 + Math.min(12, t) * 1.6) * tierMult(t);
 export const MAX_UP = 5;
 export function upgradeCost(n, up) {
+  if (n > 12) {
+    const z = zoneOf(n); const c = { [ZM(z, 'f')]: 3 + up * 2, [ZM(z, 'g')]: 2 + up, [ZM(z - 1, 'g')]: 2 + up };
+    if (up >= 2) c[ZM(z, 'b')] = up - 1;
+    return c;
+  }
   const c = { [M(n, 'f')]: 3 + up * 2, [M(n, 'g')]: 2 + up };
   if (n > 1) c[M(n - 1, 'g')] = 2 + up;
   if (up >= 2) c[M(n, 'b')] = up - 1;
@@ -199,6 +264,10 @@ export function upgradeCost(n, up) {
 
 // Skill awakening: levels 6-10 need materials. Early unlock for level-gated skills.
 export function awakenCost(lvlTo) {
+  if (lvlTo > 10) { // Lv11-15: Transcendence, zone materials of zones 2, 4, 6, 8, 10
+    const t = lvlTo - 10; const z = 2 * t;
+    return { [ZM(z, 'g')]: 4 + t, [ZM(z, 'f')]: 3 + t, [ZM(z, 'b')]: t };
+  }
   const t = lvlTo - 5; // 1..5
   const fa = Math.min(12, 2 * t - 1); const fb = Math.min(12, 2 * t);
   const c = { [M(fa, 'f')]: 3 + t, [M(fb, 'g')]: 3 + t };
@@ -218,7 +287,14 @@ export const CONSUMABLES = {
   greed: { name: 'Mimic Lure', desc: 'Double materials from the next 5 map stops.', cost: { mimicTooth: 2, vaultLeaf: 3 } },
   ember: { name: 'Ember Elixir', desc: '+20% damage for the rest of this floor.', cost: { emberBone: 3, cipherInk: 2 } },
   mirror: { name: 'Mirror Draught', desc: 'Survive one lethal blow this floor (revive at 30% HP).', cost: { mirrorShard: 3, guildBadge: 2, altarHeart: 1 } },
+  antidote: { name: 'Bog Antidote', desc: 'No poison drain for the rest of this floor. Heals 20%.', cost: { bogLotus: 3, inkedPage: 1 } },
+  lantern: { name: 'Glowcap Lantern', desc: 'Lights up the whole map of this floor (Darkness, False Windows).', cost: { glowcap: 3, drownedBone: 2 } },
+  hourglass: { name: 'Brass Hourglass', desc: 'Enemies don\'t enrage for the rest of this floor.', cost: { brassGear: 3, oreShard: 2 } },
+  salt: { name: 'Purifying Salt', desc: 'Remove all Corruption.', cost: { ironRelic: 2, goldDust: 3 } },
+  lens: { name: "Liar's Lens", desc: 'See through False Windows and spot Rubble on this floor.', cost: { candleWax: 3, crusaderAsh: 2 } },
+  phoenix: { name: 'Phoenix Draught', desc: 'Survive one lethal blow this floor, revive at 60% HP.', cost: { echoDust: 2, prophetHalo: 1, ancientMortar: 3 } },
 };
+export const CLIMB_CONS = ['salve', 'ember', 'mirror', 'antidote', 'lantern', 'hourglass', 'lens', 'phoenix'];
 
 // Boss rematch keys
 export function keyCost(n) { return { [M(n, 'b')]: 2, [M(n, 'f')]: 5, [M(n, 'g')]: 5 }; }
@@ -229,6 +305,7 @@ export const GIFT_PREFS = {
   daeho: { kind: 'f', floors: [4, 6], line: 'Dae-ho bites it to test it. "GOOD gift! Brother!"' },
   seorin: { kind: 'b', floors: [7, 10], line: 'Seo-rin pockets it without a word. Her shoulders loosen. Slightly.' },
 };
+Object.assign(GIFT_PREFS, NEW_GIFT_PREFS);
 export const BOND_LEVELS = [0, 8, 24, 56, 110, 200];
 
 // ---------- enemy reference stats per floor (from the boss data) ----------
@@ -244,7 +321,8 @@ function bossRef(f) {
 const REF = {};
 (() => {
   const combat = FLOORS.filter((f) => f.type === 'combat').map((f) => [f.n, bossRef(f)]);
-  for (let n = 1; n <= FLOORS.length; n++) {
+  for (let n = 13; n <= FLOORS.length; n++) REF[n] = refStats(n);
+  for (let n = 1; n <= 12; n++) {
     const exact = combat.find(([k]) => k === n);
     if (exact) { REF[n] = exact[1]; continue; }
     const lo = [...combat].reverse().find(([k]) => k < n); const hi = combat.find(([k]) => k > n);
@@ -283,4 +361,4 @@ export function rematchEnemies(n) {
 }
 
 // Node rewards base (xp/gold scale per floor)
-export const nodeBase = (n) => ({ xp: 5 * Math.pow(n, 1.4), gold: 7 * Math.pow(n, 1.45) });
+export const nodeBase = (n) => (n <= 12 ? { xp: 5 * Math.pow(n, 1.4), gold: 7 * Math.pow(n, 1.45) } : { xp: 5 * Math.pow(12, 1.4) * Math.pow(TUNE.rewG, n - 12), gold: 7 * Math.pow(12, 1.45) * Math.pow(TUNE.rewG, n - 12) });

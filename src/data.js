@@ -1,4 +1,5 @@
 // Static game data: classes, skills, companions, floors, talents.
+import { NEW_SKILLS, NEW_CLASSES, NEW_COMPANIONS, NEW_CHOICES, HANDMADE, genFloor, refStats, floorReward, zoneOf, TUNE } from './zones.js';
 
 export const STATS = ['str', 'agi', 'int', 'vit'];
 export const STAT_NAMES = { str: 'STR', agi: 'AGI', int: 'INT', vit: 'VIT' };
@@ -163,9 +164,9 @@ export const FLOORS = [
     reward: { xp: 280, gold: 320 }, quip: '[Correct. Your reflection goes back inside, sulking.]',
   },
   {
-    n: 12, type: 'combat', scale: 4.8, title: 'The Administrator', guardian: 'Administrator Hwan', intro: '[Final test of this version.] "So you\'re the one who keeps coming back."',
+    n: 12, type: 'combat', scale: 4.8, title: 'The Administrator', guardian: 'Administrator Hwan', intro: '[Test: Defeat the Administrator.] "So you\'re the one who keeps coming back. The Archive beyond me remembers everyone. Almost."',
     enemies: [{ name: 'Administrator Hwan', hp: 1500, atk: 40, def: 18, spd: 18, skills: ['e_judgement', 'e_erase'] }],
-    reward: { xp: 500, gold: 800, drop: 1 }, quip: '[Floor 12 cleared. Floor 13 is under construction. The System thanks you for your patience.]',
+    reward: { xp: 500, gold: 800, drop: 1 }, quip: '[Floor 12 cleared. Hwan steps aside: "Go on, then. The Glass Archive is waiting. Don\'t read anything they tore out."]',
   },
 ];
 
@@ -187,12 +188,14 @@ export const CHOICES = {
 };
 
 export const TALENTS = [
-  { id: 'body', name: 'Body of the Returner', desc: '+10% all stats per rank.', max: 5, cost: (r) => 1 + r, tier: 1 },
+  { id: 'body', name: 'Body of the Returner', desc: '+10% all stats per rank (ranks 6-30: +5% each).', max: 30, cost: (r) => 1 + r + Math.floor((r * r) / 5), tier: 1 },
   { id: 'study', name: 'Quick Study', desc: '+25% training speed per rank.', max: 4, cost: (r) => 1 + r, tier: 1 },
   { id: 'greed', name: 'Greedy Hands', desc: '+25% gold & farm yield per rank.', max: 4, cost: (r) => 1 + r, tier: 1 },
   { id: 'headstart', name: 'Head Start', desc: 'Start each run +2 levels per rank.', max: 3, cost: (r) => 2 + r * 2, tier: 2, req: 'body' },
   { id: 'bond', name: 'Bonded Souls', desc: 'Companions +15% stats per rank.', max: 3, cost: (r) => 2 + r * 2, tier: 2, req: 'study' },
   { id: 'cartographer', name: "Cartographer's Memory", desc: 'Rank 1: memories reveal hidden nodes on Floors 7+ too. Rank 2: see the full layout of floors you have never seen.', max: 2, cost: (r) => 2 + r * 2, tier: 2, req: 'greed' },
+  { id: 'tempered', name: 'Tempered by Failure', desc: '+8% max HP and ATK/MAG per rank for every Doomsday you have survived (min. 1).', max: 5, cost: (r) => 6 + r * 4, tier: 2, req: 'body' },
+  { id: 'ascent', name: 'Memory Ascent', desc: 'Adds an "Ascend" button: speed-clears every remembered floor in a row (puzzles, fights and choices you made before, and your remembered Blessing decisions).', max: 1, cost: () => 8, tier: 3, req: 'cartographer' },
   { id: 'returner', name: 'Class: Returner', desc: 'Unlock the Returner class.', max: 1, cost: () => 5, tier: 3, req: 'headstart' },
 ];
 
@@ -208,3 +211,30 @@ export const ITEM_NAMES = {
   armor: ['Padded Vest', 'Scale Mail', 'Silk Robe', 'Guard Plate', 'Shadow Cloak'],
   trinket: ['Lucky Coin', 'Glass Eye', 'Wind Charm', 'Old Ring', 'System Badge'],
 };
+
+// ---------- v3: 100 floors ----------
+Object.assign(SKILLS, NEW_SKILLS);
+Object.assign(CLASSES, NEW_CLASSES);
+Object.assign(COMPANIONS, NEW_COMPANIONS);
+Object.assign(CHOICES, NEW_CHOICES);
+CHOICES.f8_mem.text = '[Memory] "I know the guild hired you. I\'ll pay double." (-100 gold, +1 Greed)';
+CHOICES.f3_leave.text = 'Step over her. The tower is no place for kindness. (+1 Greed)';
+CHOICES.f6_gold.text = 'Take the gold. (+250 gold, +2 Greed)';
+CHOICES.f9_companion.text = 'Offer a companion. (Lose one this run, +40% ATK/MAG, +3 Greed)';
+CHOICES.f9_blood.text = 'Offer your blood. (-25% max HP this run, +30% ATK/MAG, +1 Greed)';
+CHOICES.f9_gold.text = 'Offer 400 gold. (+1 Greed)';
+for (let n = 13; n <= 100; n++) {
+  const h = HANDMADE[n]; const rw = floorReward(n);
+  if (!h) {
+    const g = genFloor(n);
+    if (g.type === 'choice') g.gchoice.options.forEach((o, i) => { CHOICES[`g${n}_${i}`] = { text: o.t, eff: o.eff }; });
+    FLOORS.push(g); continue;
+  }
+  const f = { n, zone: zoneOf(n), handmade: true, ...h, reward: { xp: Math.round(rw.xp * (h.boss ? 2 : 1.2)), gold: Math.round(rw.gold * (h.boss ? 2 : 1.2)), drop: h.boss ? 1 : 0 } };
+  if (h.enemies) {
+    const ref = refStats(n);
+    f.scale = 1;
+    f.enemies = h.enemies.map((e) => ({ name: e.name, hp: Math.round(ref.hp * e.hpM * TUNE.bossHp), atk: ref.atk * e.atkM * TUNE.bossAtk, def: ref.def * e.defM, spd: e.spd + (n - 12) * 0.25, skills: e.skills }));
+  }
+  FLOORS.push(f);
+}
